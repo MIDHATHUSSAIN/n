@@ -1,0 +1,142 @@
+public static class MakingConnectionToServer
+{
+    private static TcpClient client;
+    private static NetworkStream stream;
+    private static readonly object _lock = new object();
+    private static TaskCompletionSource<string> _responseTcs;
+
+    public static event Action<string> OnBroadcastReceived;
+    public static event Action<bool> OnConnectionStatusChanged; // Renamed for clarity
+
+    public static bool MakingConnection()
+    {
+        try
+        {
+            client = new TcpClient();
+            // Use a timeout for the connection attempt itself
+            var result = client.BeginConnect("127.0.0.1", 5001, null, null);
+            var success = result.AsyncWaitHandle.WaitOne(TimeSpan.FromSeconds(5));
+            
+            if (!success || !client.Connected) throw new Exception("Timeout");
+
+            stream = client.GetStream();
+            Task.Run(() => StartListening());
+            return true;
+        }
+        catch (Exception ex)
+        {
+            return false;
+        }
+    }
+
+    private static async Task StartListening()
+    {
+        byte[] buffer = new byte[8192];
+        try
+        {
+            while (client != null && client.Connected)
+            {
+                int bytesRead = await stream.ReadAsync(buffer, 0, buffer.Length);
+                if (bytesRead == 0) break; // Server disconnected
+
+                string message = Encoding.UTF8.GetString(buffer, 0, bytesRead);
+                
+                if (message == "REFRESH_DATA")
+                {
+                    Application.Current.Dispatcher.Invoke(() => OnBroadcastReceived?.Invoke(message));
+                }
+                else
+                {
+                    lock (_lock) { _responseTcs?.TrySetResult(message); }
+                }
+            }
+        }
+        catch { /* Connection lost */ }
+        finally
+        {
+            HandleDisconnection();
+        }
+    }
+
+    private static bool _isReconnecting = false;
+    private static void HandleDisconnection()
+    {
+        if (_isReconnecting) return;
+        _isReconnecting = true;
+
+        Application.Current.Dispatcher.Invoke(async () =>
+        {
+            // Notify UI to show the "Connection Lost" message
+            OnConnectionStatusChanged?.Invoke(false);
+
+            // Wait 30 seconds
+            await Task.Delay(TimeSpan.FromSeconds(30));
+
+            // Try one last time
+            if (MakingConnection())
+            {
+                _isReconnecting = false;
+                OnConnectionStatusChanged?.Invoke(true);
+            }
+            else
+            {
+                // Final failure: Close App
+                MessageBox.Show("Final attempt failed. Closing application.", "Error");
+                Application.Current.Shutdown();
+            }
+        });
+    }
+
+
+
+
+
+
+
+protected override void OnStartup(StartupEventArgs e)
+{
+    base.OnStartup(e);
+
+    bool connected = MakingConnectionToServer.MakingConnection();
+    
+    if (!connected)
+    {
+        // This triggers the first 30s retry logic inside the manager
+        // We can show a temporary message or just let the manager handle it.
+        MessageBox.Show("Server not found. Retrying in 30 seconds...", "Connection Issue");
+        
+        // Manual trigger of the retry logic if MakingConnection failed immediately
+        // (Since StartListening wouldn't have started)
+        Task.Run(() => typeof(MakingConnectionToServer)
+            .GetMethod("HandleDisconnection", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)
+            ?.Invoke(null, null));
+    }
+}
+}
+
+
+
+
+
+public SignInSignUpViewModel(TopBarViewModel topBarViewModel)
+{
+    _topBarViewModel = topBarViewModel;
+
+    MakingConnectionToServer.OnConnectionStatusChanged += (isConnected) =>
+    {
+        if (!isConnected)
+        {
+            // Just show the message. The Manager handles the timer and shutdown.
+            ThemedMessageBox.Show("Connection Lost", "Connection lost. Retrying once in 30s...", MessageBoxButton.OK);
+        }
+        else
+        {
+            ThemedMessageBox.Show("Connected", "Connection re-established!", MessageBoxButton.OK);
+        }
+    };
+
+    MakingConnectionToServer.OnBroadcastReceived += async (msg) =>
+    {
+        if (msg == "REFRESH_DATA") await CacheData.LoadingInitialData();
+    };
+}
